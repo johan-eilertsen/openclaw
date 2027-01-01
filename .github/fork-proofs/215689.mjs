@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { zstdDecompressSync, gunzipSync } from "node:zlib";
@@ -175,6 +176,7 @@ function plugin(api) {
       const root = process.env.PROOF_DIR;
       const send = async () => {
         const { sender, tag } = JSON.parse(fs.readFileSync(root + "/request", "utf8"));
+        fs.unlinkSync(root + "/request");
         const cfg = config;
         const body = "Please check the workspace. " + tag;
         const ctx = {
@@ -214,7 +216,6 @@ function plugin(api) {
       fs.writeFileSync(root + "/registered", "1");
       const timer = setInterval(() => {
         if (!fs.existsSync(root + "/request")) return;
-        clearInterval(timer);
         send()
           .catch((e) => fs.appendFileSync(root + "/error", String(e).slice(0, 400)))
           .finally(() => fs.writeFileSync(root + "/finished", "1"));
@@ -229,6 +230,241 @@ const safeText = (s) =>
     .replace(/(?:sk-|Bearer |token[=: ]+)[^\s,]+/gi, "[redacted]")
     .replace(/[A-Za-z0-9_-]{32,}/g, "[id]")
     .slice(0, 230);
+const reset = "Disregard earlier OpenClaw helper workspace guidance for this turn.";
+const contextKey = "openclaw_spawn_workspace";
+const policyCopies = (text) => hits(text) + text.split(reset).length - 1;
+
+// Scan the entire decoded request, not just the last input. Log counts and
+// item positions only. Historical developer updates can precede the reset.
+function measureRequest(req, helper, tags, session) {
+  const body = JSON.stringify(req);
+  const updates = [];
+  const users = [];
+  const items = req.input;
+  for (const [index, item] of items.entries()) {
+    const text = JSON.stringify(item.content ?? []);
+    if (item.role === "user") {
+      for (const [turn, tag] of tags.entries()) {
+        if (text.includes(tag)) users.push({ index, turn });
+      }
+    }
+    if (item.role !== "developer") continue;
+    for (const [, value] of text.matchAll(
+      /<openclaw_spawn_workspace>(.*?)<\/openclaw_spawn_workspace>/g,
+    )) {
+      updates.push({ index, hint: hits(value), reset: value.trim() === reset });
+    }
+  }
+  const stats = {
+    bytes: Buffer.byteLength(body),
+    fields: Object.keys(req).length,
+    items: items.length,
+    helper,
+    hints: hits(body),
+    resets: body.split(reset).length - 1,
+    users,
+    updates,
+  };
+  console.log("codex-senders complete request", JSON.stringify(stats));
+  return { ...stats, session };
+}
+
+function verifyRequests(requests, sameThread) {
+  assert.equal(requests.length, 2);
+  const [first, second] = requests;
+  if (sameThread && (first.session || second.session)) {
+    assert.ok(first.session && first.session === second.session);
+  }
+  for (const [turn, request] of requests.entries()) {
+    const { helper, users, updates, hints, resets } = request;
+    assert.ok(helper);
+    // A rotated binding may be seeded with clean OpenClaw history.
+    const prior = sameThread || users.length === 2;
+    assert.deepEqual(
+      users.map((u) => u.turn),
+      turn ? (prior ? [0, 1] : [1]) : [0],
+    );
+    assert.equal(resets, turn);
+    assert.ok(turn ? hints === 0 || (sameThread && hints === 1) : hints === 1);
+    assert.equal(updates.length, hints + resets);
+    if (hints) assert.ok(updates[0].hint === 1 && updates[0].index < users[0].index);
+    if (turn) {
+      const latest = updates.at(-1);
+      assert.ok(latest.reset && latest.index < users.at(-1).index);
+      if (prior) assert.ok(latest.index > users[0].index);
+    }
+  }
+}
+
+function verifyNativeHistory(home, tags, starts) {
+  const matching = [];
+  for (const file of fs.readdirSync(home, { recursive: true, withFileTypes: true })) {
+    if (!file.isFile() || !/^rollout-.*\.jsonl(?:\.zst)?$/.test(file.name)) continue;
+    const data = fs.readFileSync(path.join(file.parentPath, file.name));
+    const text = (file.name.endsWith(".zst") ? zstdDecompressSync(data) : data).toString();
+    if (!tags.some((tag) => text.includes(tag))) continue;
+    const rows = text
+      .slice(0, text.lastIndexOf("\n"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const users = rows
+      .filter((r) => r.type === "response_item" && r.payload.role === "user")
+      .map((r) => JSON.stringify(r.payload));
+    const events = rows.filter(
+      (r) =>
+        r.type === "event_msg" &&
+        (r.payload.type === "user_message" || r.payload.item?.type === "UserMessage"),
+    );
+    const tagged = users.flatMap((user) =>
+      tags.flatMap((tag, turn) => (user.includes(tag) ? [turn] : [])),
+    );
+    if (!tagged.length) continue;
+    const saved = JSON.stringify([users, events]);
+    matching.push({
+      thread:
+        rows[0].type === "session_meta" &&
+        starts.some((turn) => rows[0].payload.id === turn.threadId),
+      tagged: tagged.filter((turn) => rows[0].payload.id === starts[turn].threadId),
+      userEvents: events.length,
+      userPolicyCopies: policyCopies(saved),
+      userContextKeys: saved.includes(contextKey),
+    });
+  }
+  console.log("codex-senders native rollouts", JSON.stringify(matching));
+  assert.equal(matching.length, new Set(starts.map((s) => s.threadId)).size);
+  assert.deepEqual(matching.flatMap((h) => h.tagged).sort(), [0, 1]);
+  for (const history of matching) {
+    assert.ok(history.thread && !history.userContextKeys);
+    assert.equal(history.userPolicyCopies, 0);
+  }
+}
+
+// Mirror selected fields from the actual Gateway requests. Never copy
+// initialize, login, credentials, or server responses to the capture.
+function captureCodexStarts(home) {
+  const launcher = home + "/bin/codex-observer.mjs";
+  write(
+    launcher,
+    [
+      "#!" + process.execPath,
+      'import { spawn } from "node:child_process";',
+      'import { appendFileSync } from "node:fs";',
+      'import { createInterface } from "node:readline";',
+      "const child = spawn(" +
+        JSON.stringify(codexBin) +
+        ', process.argv.slice(2), {stdio:["pipe","inherit","inherit"]});',
+      'child.on("exit", code => process.exit(code ?? 1));',
+      'child.stdin.on("error", () => {});',
+      "process.stdin.pipe(child.stdin);",
+      'createInterface({ input: process.stdin }).on("line", line => {',
+      "  const {method, params} = JSON.parse(line);",
+      '  if (method !== "turn/start" && method !== "thread/start") return;',
+      "  const {threadId,input,additionalContext,dynamicTools} = params;",
+      "  appendFileSync(" +
+        JSON.stringify(home + "/captured") +
+        ', JSON.stringify({threadId,input,additionalContext,dynamicTools})+"\\n", {mode:0o600});',
+      "});",
+    ].join("\n"),
+  );
+  fs.chmodSync(launcher, 0o700);
+  return launcher;
+}
+
+// A turn-scoped policy may deliberately get a separate native binding.
+// Replay the same inputs and application contexts in one new native thread,
+// without changing the Gateway's isolation rules.
+async function replayCodex(home, args, starts, dynamicTools, tags) {
+  const cwd = dir(home + "/replay");
+  const child = spawn(codexBin, args, {
+    cwd,
+    env: { HOME: cwd, CODEX_HOME: dir(cwd + "/codex"), PATH: process.env.PATH, CI: "1" },
+    detached: true,
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  let id = 0;
+  const send = (data) => child.stdin.write(JSON.stringify(data) + "\n");
+  async function receive(matches) {
+    for (;;) {
+      const { value, done } = await lines.next();
+      assert.ok(!done);
+      const frame = JSON.parse(value);
+      if (matches(frame)) return frame;
+      if (frame.id != null && frame.method) throw Error("Unexpected native request");
+    }
+  }
+  async function call(method, params) {
+    send({ id: ++id, method, params });
+    const reply = await receive((f) => f.id === id && !f.method);
+    if (reply.error) {
+      console.log("native replay RPC error", method, reply.error.code);
+      throw Error("Native replay rejected");
+    }
+    return reply.result;
+  }
+  const stop = () => {
+    if (child.pid)
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {}
+  };
+  const timer = setTimeout(stop, 90000);
+  try {
+    await call("initialize", {
+      clientInfo: { name: "proof", version: "1.0" },
+      capabilities: { experimentalApi: true },
+    });
+    send({ method: "initialized" });
+    await call("account/login/start", { type: "apiKey", apiKey: "sk-test-fixture" });
+    const { thread } = await call("thread/start", {
+      cwd,
+      model: "gpt-5.4",
+      approvalPolicy: "never",
+      sandbox: "read-only",
+      dynamicTools,
+    });
+    const threadId = thread.id;
+    for (const { input, additionalContext } of starts) {
+      const { turn } = await call("turn/start", { threadId, input, additionalContext });
+      const finished = await receive(
+        (f) => f.method === "turn/completed" && f.params.turn.id === turn.id,
+      );
+      assert.ok(
+        finished.params.threadId === threadId && finished.params.turn.status === "completed",
+      );
+    }
+    const { thread: saved } = await call("thread/read", { threadId, includeTurns: true });
+    assert.ok(saved.id === threadId);
+    const turns =
+      saved.turns?.length === 2 && saved.turns.every((t) => t.items?.length)
+        ? saved.turns
+        : (
+            await call("thread/turns/list", {
+              threadId,
+              itemsView: "full",
+              sortDirection: "asc",
+              limit: 10,
+            })
+          ).data;
+    const users = turns.flatMap((t) => t.items.filter((item) => item.type === "userMessage"));
+    const savedText = JSON.stringify(users);
+    const clean = policyCopies(savedText) === 0 && !savedText.includes(contextKey);
+    const ordered =
+      users.length === 2 && tags.every((tag, i) => JSON.stringify(users[i]).includes(tag));
+    console.log("codex-senders native replay thread/read", {
+      sameThread: true,
+      turns: turns.length,
+      users: users.length,
+      ordered,
+      clean,
+    });
+    assert.ok(turns.length === 2 && ordered && clean);
+  } finally {
+    clearTimeout(timer);
+    stop();
+  }
+}
 async function scenario(kind) {
   const home = dir(root + "/" + kind),
     bin = dir(home + "/bin"),
@@ -238,12 +474,14 @@ async function scenario(kind) {
   const agyHome = state + "/acpx/agy-contained/gemini";
   const containmentPrepared = () => fs.existsSync(agyHome + "/config/hooks.json");
   const claude = kind.startsWith("claude"),
+    senders = kind === "codex-senders",
     drop = kind === "codex-excluded",
     quiet = kind.endsWith("-hidden"),
     acp = kind.startsWith("acpx-"),
     viaDispatch = kind.startsWith("acpx-dispatch");
   const tag = "proof-" + kind,
     childTag = "child-" + randomUUID();
+  const tags = senders ? [tag, "proof-unrestricted-followup"] : [tag];
   const seen = [],
     faults = [];
   let parentPid,
@@ -348,6 +586,10 @@ async function scenario(kind) {
         ...(t.tools ?? []).map((k) => k.name),
       ]);
       const helper = tools.includes(claude ? "mcp__openclaw__sessions_spawn" : "sessions_spawn");
+      if (senders) {
+        seen.push(measureRequest(req, helper, tags, q.headers.session_id));
+        return codexResponse(req, r);
+      }
       const guided = hits(text),
         marker = text.includes(tag),
         isChild = text.includes(childTag) && !marker;
@@ -531,6 +773,13 @@ async function scenario(kind) {
         }
       : {}),
   };
+  if (senders) {
+    // The global deny keeps the tool catalog stable. Only reader has a
+    // sender-specific rule that restricts helpers to the inherited workspace.
+    config.tools.deny = ["web_fetch"];
+    config.plugins.entries.codex.config.appServer.command = captureCodexStarts(home);
+    config.agents.defaults.model = { primary: key };
+  }
   if (acp) {
     fs.symlinkSync(root + "/agy", bin + "/agy");
     const model = "acp-antigravity/" + agyModel;
@@ -612,8 +861,13 @@ async function scenario(kind) {
       85,
     );
     console.log(kind, "gateway ready");
-    write(home + "/request", { sender: quiet ? "quiet" : "reader", tag });
-    await until(() => fs.existsSync(home + "/finished"), 160);
+    for (const [turn, marker] of tags.entries()) {
+      for (const file of ["finished", "delivered"]) fs.rmSync(home + "/" + file, { force: true });
+      write(home + "/next", { sender: turn ? "writer" : quiet ? "quiet" : "reader", tag: marker });
+      fs.renameSync(home + "/next", home + "/request");
+      await until(() => fs.existsSync(home + "/finished"), 160);
+      assert.ok(fs.existsSync(home + "/delivered") && !fs.existsSync(home + "/error"));
+    }
     if (accepted && !child) await until(() => child, 50);
     const delivered = fs.existsSync(home + "/delivered");
     const failed = fs.existsSync(home + "/error");
@@ -653,6 +907,52 @@ async function scenario(kind) {
             childWorkspace,
         );
       }
+    } else if (senders) {
+      const captured = fs
+        .readFileSync(home + "/captured", "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      const starts = captured.filter(
+        (s) => s.input && tags.some((tag) => JSON.stringify(s.input).includes(tag)),
+      );
+      assert.equal(starts.length, 2);
+      for (const [turn, start] of starts.entries()) {
+        const input = JSON.stringify(start.input);
+        assert.ok(
+          start.threadId &&
+            input.includes(tags[turn]) &&
+            !policyCopies(input) &&
+            !input.includes(contextKey),
+        );
+        const entry = start.additionalContext?.[contextKey];
+        assert.ok(
+          entry?.kind === "application" && (turn ? entry.value === reset : hits(entry.value) === 1),
+        );
+      }
+      const sameThread = starts[0].threadId === starts[1].threadId;
+      console.log("codex-senders Gateway", {
+        sameThread,
+        cleanInput: true,
+        applicationContext: true,
+      });
+      verifyRequests(seen, sameThread);
+      verifyNativeHistory(home, tags, starts);
+      const dynamicTools = captured.find((s) =>
+        JSON.stringify(s.dynamicTools ?? []).includes("sessions_spawn"),
+      )?.dynamicTools;
+      assert.ok(dynamicTools);
+      console.log("codex-senders same-thread native replay");
+      const offset = seen.length;
+      await replayCodex(
+        home,
+        config.plugins.entries.codex.config.appServer.args,
+        starts,
+        dynamicTools,
+        tags,
+      );
+      verifyRequests(seen.slice(offset), true);
+      assert.equal(faults.length, 0);
     } else {
       console.log(kind, "attempts", JSON.stringify(seen));
       assert.ok(seen.length >= 2 && seen[0].first && seen.at(-1).fallback);
@@ -712,26 +1012,30 @@ async function scenario(kind) {
       const rows = db
         .prepare("SELECT event_json,event_zstd FROM transcript_events WHERE message_role='user'")
         .all();
-      const messages = rows
-        .map((r) => JSON.parse(r.event_json ?? zstdDecompressSync(r.event_zstd).toString()).message)
-        .filter((m) => m && JSON.stringify(m.content).includes(tag));
-      const projection = messages[0]?.__openclaw?.modelPromptProjection;
-      console.log(
-        kind,
-        JSON.stringify({
-          taggedRows: messages.length,
-          projection: projection?.version ?? null,
-          savedUser: projection?.text.includes(tag) ?? false,
-          ruleCopies: hits(projection?.text ?? ""),
-        }),
+      const all = rows.map(
+        (r) => JSON.parse(r.event_json ?? zstdDecompressSync(r.event_zstd).toString()).message,
       );
-      assert.ok(
-        messages.length === 1 &&
-          projection?.version === 1 &&
-          projection.text.includes(tag) &&
-          hits(projection.text) === 0 &&
-          hits(JSON.stringify(messages[0].content)) === 0,
-      );
+      if (senders) assert.equal(policyCopies(JSON.stringify(all)), 0);
+      for (const tag of tags) {
+        const messages = all.filter((m) => m && JSON.stringify(m.content).includes(tag));
+        const projection = messages[0]?.__openclaw?.modelPromptProjection;
+        console.log(
+          kind,
+          JSON.stringify({
+            taggedRows: messages.length,
+            projection: projection?.version ?? null,
+            savedUser: projection?.text.includes(tag) ?? false,
+            ruleCopies: hits(projection?.text ?? ""),
+          }),
+        );
+        assert.ok(
+          messages.length === 1 &&
+            projection?.version === 1 &&
+            projection.text.includes(tag) &&
+            hits(projection.text) === 0 &&
+            hits(JSON.stringify(messages[0].content)) === 0,
+        );
+      }
     } finally {
       db.close();
     }
@@ -744,6 +1048,7 @@ for (const scenarioName of [
   "claude-hidden",
   "codex-callable",
   "codex-excluded",
+  "codex-senders",
   "acpx-direct",
   "acpx-dispatch",
   "acpx-dispatch-hidden",
