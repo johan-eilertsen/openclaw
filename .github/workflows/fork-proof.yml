@@ -24,7 +24,7 @@ on:
         description: "Space-separated paths to test files (required in tests mode)"
         type: string
       project:
-        description: "Optional Vitest project, e.g. extension-database-workers"
+        description: "Vitest project when selecting files, e.g. extension-database-workers"
         type: string
 permissions: {}
 concurrency:
@@ -47,22 +47,31 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$HEAD_SHA" =~ ^[a-f0-9]{40}$ && "$PR" =~ ^(0|[1-9][0-9]{0,8})$ ]]
-          [[ "$BRANCH" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_./-]*$ ]]
+          [[ "$HEAD_SHA" =~ ^[a-f0-9]{40}$ && "$PR" =~ ^(0|[1-9][0-9]{0,8})$ ]] || exit 1
+          [[ "$BRANCH" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_./-]*$ ]] || exit 1
           git check-ref-format "refs/heads/$BRANCH"
-          [[ "$MODE" =~ ^(tests|runtime|gateway)$ ]]
-          [[ "$MODE" != tests || -n "${FILES// /}" ]]
-          [[ -z "$PROJECT" || "$PROJECT" =~ ^[a-z0-9-]+$ ]]
-          [[ "$FILES" != *$'\n'* ]]
+          [[ "$MODE" =~ ^(tests|runtime|gateway)$ ]] || exit 1
+          [[ "$MODE" != tests || -n "${FILES// /}" ]] || exit 1
+          [[ -z "$FILES" || "$PROJECT" =~ ^[a-z0-9-]+$ ]] || exit 1
+          [[ "$FILES" != *$'\n'* ]] || exit 1
           if [[ "$PR" != 0 ]]; then
             actual=$(git ls-remote --exit-code https://github.com/openclaw/openclaw.git "refs/pull/$PR/head" | cut -f1)
-            [[ "$actual" == "$HEAD_SHA" ]]
+            [[ "$actual" == "$HEAD_SHA" ]] || exit 1
           fi
           git init -q candidate
           git -C candidate remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
           git -C candidate fetch --no-tags --depth=1 origin "refs/heads/$BRANCH"
-          [[ "$(git -C candidate rev-parse FETCH_HEAD)" == "$HEAD_SHA" ]]
+          [[ "$(git -C candidate rev-parse FETCH_HEAD)" == "$HEAD_SHA" ]] || exit 1
           git -C candidate checkout -q --detach FETCH_HEAD
+          if [[ -n "$FILES" ]]; then
+            test -f "candidate/test/vitest/vitest.$PROJECT.config.ts"
+            read -ra paths <<< "$FILES"
+            (( ${#paths[@]} > 0 )) || exit 1
+            for file in "${paths[@]}"; do
+              [[ "$file" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_./-]*\.test\.[cm]?[jt]sx?$ && "$file" != *..* ]] || exit 1
+              git -C candidate ls-files --error-unmatch -- "$file"
+            done
+          fi
           if [[ "$MODE" == gateway ]]; then
             git -C candidate fetch --no-tags --depth=1 origin "$GITHUB_SHA"
             git -C candidate show "$GITHUB_SHA:.github/fork-proofs/$PR.mjs" > "$RUNNER_TEMP/probe.mjs"
@@ -81,7 +90,7 @@ jobs:
           fi
           export PATH="$(dirname "$node_bin"):$PATH"
           spec=$(jq -r .packageManager package.json)
-          [[ "$spec" =~ ^pnpm@([0-9]+\.[0-9]+\.[0-9]+)(\+sha512\.([0-9a-f]{128}))?$ ]]
+          [[ "$spec" =~ ^pnpm@([0-9]+\.[0-9]+\.[0-9]+)(\+sha512\.([0-9a-f]{128}))?$ ]] || exit 1
           version=${BASH_REMATCH[1]}
           hash=${BASH_REMATCH[3]}
           mkdir -p "$RUNNER_TEMP/pnpm"
@@ -123,22 +132,13 @@ jobs:
         run: |
           set -euo pipefail
           read -ra paths <<< "$FILES"
-          (( ${#paths[@]} > 0 ))
+          config="test/vitest/vitest.$PROJECT.config.ts"
+          test -f "$config"
+          node --no-maglev --no-concurrent-sparkplug --js-base-64 --expose-gc node_modules/vitest/vitest.mjs run --maxWorkers=1 --no-file-parallelism --testTimeout=60000 --hookTimeout=60000 --config "$config" --passWithNoTests=false "${paths[@]}" --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/report.json"
           for file in "${paths[@]}"; do
-            [[ "$file" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_./-]*\.test\.[cm]?[jt]sx?$ && "$file" != *..* ]]
-            git ls-files --error-unmatch -- "$file"
+            jq -e --arg file "$PWD/$file" 'any(.testResults[]; .name==$file and any(.assertionResults[]; .status=="passed"))' "$RUNNER_TEMP/report.json"
           done
-          if [[ -n "$PROJECT" ]]; then
-            config="test/vitest/vitest.$PROJECT.config.ts"
-            test -f "$config"
-            node --no-maglev --no-concurrent-sparkplug --js-base-64 --expose-gc node_modules/vitest/vitest.mjs run --maxWorkers=1 --no-file-parallelism --testTimeout=60000 --hookTimeout=60000 --config "$config" --passWithNoTests=false "${paths[@]}" --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/report.json"
-            for file in "${paths[@]}"; do
-              jq -e --arg file "$PWD/$file" 'any(.testResults[]; .name==$file and any(.assertionResults[]; .status=="passed"))' "$RUNNER_TEMP/report.json"
-            done
-            jq -r '"Passed tests: " + (.numPassedTests|tostring)' "$RUNNER_TEMP/report.json" >> "$GITHUB_STEP_SUMMARY"
-          else
-            pnpm test "${paths[@]}" --maxWorkers=1
-          fi
+          jq -r '"Passed tests: " + (.numPassedTests|tostring)' "$RUNNER_TEMP/report.json" >> "$GITHUB_STEP_SUMMARY"
       - name: Isolated Gateway scenario
         if: inputs.mode == 'gateway'
         working-directory: candidate
@@ -152,10 +152,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$(git -C candidate rev-parse HEAD)" == "$HEAD_SHA" ]]
-          [[ "$(git -C candidate ls-remote --exit-code origin "refs/heads/$BRANCH" | cut -f1)" == "$HEAD_SHA" ]]
+          [[ "$(git -C candidate rev-parse HEAD)" == "$HEAD_SHA" ]] || exit 1
+          [[ "$(git -C candidate ls-remote --exit-code origin "refs/heads/$BRANCH" | cut -f1)" == "$HEAD_SHA" ]] || exit 1
           if [[ "$PR" != 0 ]]; then
-            [[ "$(git ls-remote --exit-code https://github.com/openclaw/openclaw.git "refs/pull/$PR/head" | cut -f1)" == "$HEAD_SHA" ]]
+            [[ "$(git ls-remote --exit-code https://github.com/openclaw/openclaw.git "refs/pull/$PR/head" | cut -f1)" == "$HEAD_SHA" ]] || exit 1
           fi
           git -C candidate diff --exit-code --quiet HEAD
       - name: Remove disposable files

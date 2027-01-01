@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { zstdDecompressSync, gunzipSync } from "node:zlib";
 const root = process.env.HOME,
@@ -188,6 +189,8 @@ function plugin(api) {
           Timestamp: Date.now(),
         };
         const deliver = async (payload) => {
+          if (!payload.isError && payload.text?.includes("Done"))
+            fs.writeFileSync(root + "/delivered", "1");
           if (payload.isError)
             fs.appendFileSync(root + "/error", String(payload.text).slice(0, 400));
         };
@@ -231,6 +234,9 @@ async function scenario(kind) {
     childTag = "child-" + randomUUID();
   const seen = [],
     faults = [];
+  let parentPid,
+    childPid,
+    childWorkspace = false;
   let refused = false,
     retried = false,
     accepted = false,
@@ -266,7 +272,14 @@ async function scenario(kind) {
       );
       if (claude) {
         let tool;
+        const pid = url.match(/^\/client-(\d+)\//)?.[1];
+        if (marker && pid && !parentPid) parentPid = pid;
         if (isChild) {
+          childPid = pid;
+          childWorkspace =
+            !!pid &&
+            fs.existsSync(home + "/cwd-" + pid) &&
+            fs.readFileSync(home + "/cwd-" + pid, "utf8").trim() === workspace;
           child = true;
         } else if (marker) {
           const responses = (req.messages ?? [])
@@ -298,7 +311,7 @@ async function scenario(kind) {
         claudeResponse(req, r, tool);
       } else {
         const first = req.model === "gpt-5.4";
-        if (marker) seen.push({ helper, guided, first });
+        if (marker) seen.push({ helper, guided, first, fallback: req.model === "gpt-5.4-mini" });
         if (first && marker) {
           write(home + "/failed", "1");
           r.writeHead(404, { "Content-Type": "application/json" });
@@ -327,10 +340,10 @@ async function scenario(kind) {
     launcher,
     [
       "#!/bin/sh",
-      "pwd >> " + home + "/cwd",
+      "pwd > " + home + "/cwd-$$",
       "export ANTHROPIC_BASE_URL=" +
         base +
-        " ANTHROPIC_API_KEY=fixture CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 ENABLE_TOOL_SEARCH=false",
+        "/client-$$ ANTHROPIC_API_KEY=fixture CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 ENABLE_TOOL_SEARCH=false",
       "exec " + real + ' "$@"',
     ].join("\n") + "\n",
   );
@@ -424,7 +437,7 @@ async function scenario(kind) {
               openai: {
                 api: "openai-responses",
                 apiKey: { source: "env", provider: "default", id: "OPENAI_API_KEY" },
-                baseUrl: base + "/v1",
+                baseUrl: "https://api.openai.com/v1",
                 models: [],
               },
             },
@@ -457,7 +470,7 @@ async function scenario(kind) {
       ? { ANTHROPIC_API_KEY: "fixture", CLAUDE_CONFIG_DIR: dir(home + "/claude") }
       : {
           OPENAI_API_KEY: "sk-test-fixture",
-          OPENAI_BASE_URL: base + "/v1",
+
           OPENCLAW_AGENT_RUNTIME: "codex",
         }),
   };
@@ -491,27 +504,48 @@ async function scenario(kind) {
     write(home + "/request", { sender: quiet ? "quiet" : "reader", tag, drop });
     await until(() => fs.existsSync(home + "/finished"), 160);
     if (accepted && !child) await until(() => child, 50);
+    const delivered = fs.existsSync(home + "/delivered");
+    const failed = fs.existsSync(home + "/error");
+    console.log(
+      kind,
+      JSON.stringify({
+        delivered,
+        failed,
+        childWorkspace,
+        distinctChild: !!childPid && childPid !== parentPid,
+      }),
+    );
+    assert.ok(delivered && !failed);
     assert.equal(faults.length, 0);
     if (claude) {
       assert.deepEqual(seen, [{ helper: !quiet, guided: quiet ? 0 : 1 }]);
       if (!quiet) {
-        const starts = fs
-          .readFileSync(home + "/cwd", "utf8")
-          .trim()
-          .split("\n")
-          .filter((line) => line === workspace).length;
-        console.log(kind, JSON.stringify({ refused, retried, accepted, child, starts }));
-        assert.ok(refused && retried && accepted && child && starts >= 2);
+        console.log(kind, JSON.stringify({ refused, retried, accepted, child, childWorkspace }));
+        assert.ok(
+          refused &&
+            retried &&
+            accepted &&
+            child &&
+            parentPid &&
+            childPid &&
+            parentPid !== childPid &&
+            childWorkspace,
+        );
       }
     } else {
       console.log(kind, "dynamic exclusion read", fs.existsSync(home + "/excluded"));
-      assert.ok(seen.some((x) => x.first) && seen.some((x) => !x.first));
+      assert.equal(fs.existsSync(home + "/excluded"), drop);
+      assert.ok(seen.length >= 2 && seen[0].first && seen.at(-1).fallback);
+      const switchAt = seen.findIndex((x) => x.fallback);
+      assert.ok(
+        seen.slice(0, switchAt).every((x) => x.first) &&
+          seen.slice(switchAt).every((x) => x.fallback),
+      );
       for (const x of seen) {
         const active = x.first || !drop;
         assert.ok(x.helper === active && x.guided === Number(active));
       }
     }
-    console.log(kind, "PASS");
   } catch (e) {
     console.log(
       kind,
@@ -521,7 +555,7 @@ async function scenario(kind) {
         registered: fs.existsSync(home + "/registered"),
         inputs: seen.length,
         faults,
-        launched: fs.existsSync(home + "/cwd"),
+        launched: fs.readdirSync(home).some((n) => n.startsWith("cwd-")),
       }),
     );
     if (fs.existsSync(home + "/error"))
@@ -540,13 +574,47 @@ async function scenario(kind) {
     try {
       process.kill(-g.pid, "SIGTERM");
     } catch {}
-    await Promise.race([closed, wait(5000)]);
+    await Promise.race([closed, wait(12000, undefined, { ref: false })]);
     try {
       process.kill(-g.pid, "SIGKILL");
     } catch {}
     server.closeAllConnections();
     server.close();
   }
+  assert.ok(g.exitCode !== null);
+  if (!claude) {
+    const db = new DatabaseSync(state + "/agents/main/agent/openclaw-agent.sqlite", {
+      readOnly: true,
+    });
+    try {
+      const rows = db
+        .prepare("SELECT event_json,event_zstd FROM transcript_events WHERE message_role='user'")
+        .all();
+      const messages = rows
+        .map((r) => JSON.parse(r.event_json ?? zstdDecompressSync(r.event_zstd).toString()).message)
+        .filter((m) => m && JSON.stringify(m.content).includes(tag));
+      const projection = messages[0]?.__openclaw?.modelPromptProjection;
+      console.log(
+        kind,
+        JSON.stringify({
+          taggedRows: messages.length,
+          projection: projection?.version ?? null,
+          savedUser: projection?.text.includes(tag) ?? false,
+          ruleCopies: hits(projection?.text ?? ""),
+        }),
+      );
+      assert.ok(
+        messages.length === 1 &&
+          projection?.version === 1 &&
+          projection.text.includes(tag) &&
+          hits(projection.text) === 0 &&
+          hits(JSON.stringify(messages[0].content)) === 0,
+      );
+    } finally {
+      db.close();
+    }
+  }
+  console.log(kind, "PASS");
 }
 let failed = 0;
 for (const scenarioName of [
@@ -559,7 +627,13 @@ for (const scenarioName of [
     await scenario(scenarioName);
   } catch (e) {
     failed++;
-    console.log("Failed scenario", scenarioName, e.name);
+    console.log(
+      "Failed scenario",
+      scenarioName,
+      e.name,
+      e.code,
+      e.stack?.match(/probe\.mjs:\d+:\d+/)?.[0],
+    );
   }
 }
 assert.equal(failed, 0);
