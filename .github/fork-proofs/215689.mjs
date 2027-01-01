@@ -150,24 +150,8 @@ function plugin(api) {
     start({ config }) {
       const root = process.env.PROOF_DIR;
       const send = async () => {
-        const { sender, tag, drop } = JSON.parse(fs.readFileSync(root + "/request", "utf8"));
-        const cfg = { ...config };
-        const codex = config.plugins.entries.codex;
-        if (drop) {
-          const next = { ...codex.config };
-          Object.defineProperty(next, "codexDynamicToolsExclude", {
-            enumerable: true,
-            get() {
-              const exclude = fs.existsSync(root + "/failed");
-              if (exclude) fs.writeFileSync(root + "/excluded", "1");
-              return exclude ? ["sessions_spawn"] : [];
-            },
-          });
-          cfg.plugins = {
-            ...config.plugins,
-            entries: { ...config.plugins.entries, codex: { ...codex, config: next } },
-          };
-        }
+        const { sender, tag } = JSON.parse(fs.readFileSync(root + "/request", "utf8"));
+        const cfg = config;
         const body = "Please check the workspace. " + tag;
         const ctx = {
           Body: body,
@@ -247,7 +231,11 @@ async function scenario(kind) {
       let body = [];
       for await (const part of q) body.push(part);
       const url = new URL(q.url, "http://localhost").pathname;
-      if (!url.endsWith("/messages") && !url.endsWith("/responses")) {
+      if (q.method === "GET" && url === "/v1/responses") {
+        r.writeHead(426).end();
+        return;
+      }
+      if (q.method !== "POST" || !(claude ? url.endsWith("/messages") : url === "/v1/responses")) {
         r.writeHead(404);
         r.end("{}");
         return;
@@ -313,7 +301,6 @@ async function scenario(kind) {
         const first = req.model === "gpt-5.4";
         if (marker) seen.push({ helper, guided, first, fallback: req.model === "gpt-5.4-mini" });
         if (first && marker) {
-          write(home + "/failed", "1");
           r.writeHead(404, { "Content-Type": "application/json" });
           r.end(
             JSON.stringify({
@@ -412,6 +399,7 @@ async function scenario(kind) {
           enabled: !claude,
           config: {
             codexDynamicToolsLoading: "direct",
+            ...(drop ? { codexDynamicToolsExclude: ["sessions_spawn"] } : {}),
             appServer: {
               command: codexBin,
               args: [
@@ -470,7 +458,6 @@ async function scenario(kind) {
       ? { ANTHROPIC_API_KEY: "fixture", CLAUDE_CONFIG_DIR: dir(home + "/claude") }
       : {
           OPENAI_API_KEY: "sk-test-fixture",
-
           OPENCLAW_AGENT_RUNTIME: "codex",
         }),
   };
@@ -501,7 +488,7 @@ async function scenario(kind) {
       85,
     );
     console.log(kind, "gateway ready");
-    write(home + "/request", { sender: quiet ? "quiet" : "reader", tag, drop });
+    write(home + "/request", { sender: quiet ? "quiet" : "reader", tag });
     await until(() => fs.existsSync(home + "/finished"), 160);
     if (accepted && !child) await until(() => child, 50);
     const delivered = fs.existsSync(home + "/delivered");
@@ -533,8 +520,7 @@ async function scenario(kind) {
         );
       }
     } else {
-      console.log(kind, "dynamic exclusion read", fs.existsSync(home + "/excluded"));
-      assert.equal(fs.existsSync(home + "/excluded"), drop);
+      console.log(kind, "attempts", JSON.stringify(seen));
       assert.ok(seen.length >= 2 && seen[0].first && seen.at(-1).fallback);
       const switchAt = seen.findIndex((x) => x.fallback);
       assert.ok(
@@ -542,7 +528,7 @@ async function scenario(kind) {
           seen.slice(switchAt).every((x) => x.fallback),
       );
       for (const x of seen) {
-        const active = x.first || !drop;
+        const active = !drop;
         assert.ok(x.helper === active && x.guided === Number(active));
       }
     }
