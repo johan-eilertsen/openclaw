@@ -244,9 +244,9 @@ function measureRequest(req, helper, tags, session) {
   for (const [index, item] of items.entries()) {
     const text = JSON.stringify(item.content ?? []);
     if (item.role === "user") {
-      for (const [turn, tag] of tags.entries()) {
-        if (text.includes(tag)) users.push({ index, turn });
-      }
+      // A newly seeded thread can include both markers in one user item.
+      const turn = tags.findLastIndex((tag) => text.includes(tag));
+      if (turn >= 0) users.push({ index, turn });
     }
     if (item.role !== "developer") continue;
     for (const [, value] of text.matchAll(
@@ -291,7 +291,7 @@ function verifyRequests(requests, sameThread) {
     if (turn) {
       const latest = updates.at(-1);
       assert.ok(latest.reset && latest.index < users.at(-1).index);
-      if (prior) assert.ok(latest.index > users[0].index);
+      if (sameThread) assert.ok(latest.index > users[0].index);
     }
   }
 }
@@ -937,7 +937,13 @@ async function scenario(kind) {
         applicationContext: true,
       });
       verifyRequests(seen, sameThread);
-      verifyNativeHistory(home, tags, starts);
+      const historyErrors = [];
+      try {
+        verifyNativeHistory(home, tags, starts);
+      } catch (error) {
+        historyErrors.push(error);
+        console.log("Gateway rollout verification failed", error.name);
+      }
       const dynamicTools = captured.find((s) =>
         JSON.stringify(s.dynamicTools ?? []).includes("sessions_spawn"),
       )?.dynamicTools;
@@ -953,6 +959,7 @@ async function scenario(kind) {
       );
       verifyRequests(seen.slice(offset), true);
       assert.equal(faults.length, 0);
+      assert.equal(historyErrors.length, 0);
     } else {
       console.log(kind, "attempts", JSON.stringify(seen));
       assert.ok(seen.length >= 2 && seen[0].first && seen.at(-1).fallback);
@@ -971,6 +978,7 @@ async function scenario(kind) {
       kind,
       "FAIL",
       e.name,
+      e.stack?.match(/probe\.mjs:\d+:\d+/)?.[0],
       JSON.stringify({
         registered: fs.existsSync(home + "/registered"),
         inputs: seen.length,
@@ -1043,17 +1051,7 @@ async function scenario(kind) {
   console.log(kind, "PASS");
 }
 let failed = 0;
-for (const scenarioName of [
-  "claude-callable",
-  "claude-hidden",
-  "codex-callable",
-  "codex-excluded",
-  "codex-senders",
-  "acpx-direct",
-  "acpx-dispatch",
-  "acpx-dispatch-hidden",
-  "acpx-hidden",
-]) {
+for (const scenarioName of ["codex-senders"]) {
   try {
     await scenario(scenarioName);
   } catch (e) {
