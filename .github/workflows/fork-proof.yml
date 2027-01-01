@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       pr:
-        description: "OpenClaw PR number, or 0 before opening"
+        description: "OpenClaw PR number, or 0 for a candidate (gateway branch proof/pr-NUMBER-SHA10)"
         required: true
         type: string
       head:
@@ -74,7 +74,13 @@ jobs:
           fi
           if [[ "$MODE" == gateway ]]; then
             git -C candidate fetch --no-tags --depth=1 origin "$GITHUB_SHA"
-            git -C candidate show "$GITHUB_SHA:.github/fork-proofs/$PR.mjs" > "$RUNNER_TEMP/probe.mjs"
+            scenario="$PR"
+            if [[ "$PR" == 0 ]]; then
+              [[ "$BRANCH" =~ ^proof/pr-([1-9][0-9]{0,8})-([0-9a-f]{10})$ ]] || exit 1
+              scenario="${BASH_REMATCH[1]}"
+              [[ "${BASH_REMATCH[2]}" == "${HEAD_SHA:0:10}" ]] || exit 1
+            fi
+            git -C candidate show "$GITHUB_SHA:.github/fork-proofs/$scenario.mjs" > "$RUNNER_TEMP/probe.mjs"
           fi
           echo "Candidate $HEAD_SHA on $BRANCH, workflow $GITHUB_SHA"
           printf 'Candidate `%s` · workflow `%s` · %s\n' "$HEAD_SHA" "$GITHUB_SHA" "$MODE" >> "$GITHUB_STEP_SUMMARY"
