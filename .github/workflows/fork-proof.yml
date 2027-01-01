@@ -1,0 +1,174 @@
+name: Fork proof
+run-name: "Proof ${{ inputs.pr }} · ${{ inputs.head }} · ${{ inputs.mode }}"
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "OpenClaw PR number, or 0 before opening"
+        required: true
+        type: string
+      head:
+        description: "Reviewed full commit SHA on a branch in this fork"
+        required: true
+        type: string
+      branch:
+        description: "Branch in this fork"
+        required: true
+        type: string
+      mode:
+        description: "Choose the smallest check that exercises the change"
+        required: true
+        type: choice
+        options: [tests, runtime, gateway]
+      files:
+        description: "Space-separated paths to test files (required in tests mode)"
+        type: string
+      project:
+        description: "Optional Vitest project, e.g. extension-database-workers"
+        type: string
+permissions: {}
+concurrency:
+  group: fork-proof-${{ inputs.branch }}
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'johan-eilertsen/openclaw' && github.actor == github.repository_owner && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PR: ${{ inputs.pr }}
+      HEAD_SHA: ${{ inputs.head }}
+      BRANCH: ${{ inputs.branch }}
+      MODE: ${{ inputs.mode }}
+      FILES: ${{ inputs.files }}
+      PROJECT: ${{ inputs.project }}
+    steps:
+      - name: Verify branch and upstream revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$HEAD_SHA" =~ ^[a-f0-9]{40}$ && "$PR" =~ ^(0|[1-9][0-9]{0,8})$ ]]
+          [[ "$BRANCH" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_./-]*$ ]]
+          git check-ref-format "refs/heads/$BRANCH"
+          [[ "$MODE" =~ ^(tests|runtime|gateway)$ ]]
+          [[ "$MODE" != tests || -n "${FILES// /}" ]]
+          [[ -z "$PROJECT" || "$PROJECT" =~ ^[a-z0-9-]+$ ]]
+          [[ "$FILES" != *$'\n'* ]]
+          if [[ "$PR" != 0 ]]; then
+            actual=$(git ls-remote --exit-code https://github.com/openclaw/openclaw.git "refs/pull/$PR/head" | cut -f1)
+            [[ "$actual" == "$HEAD_SHA" ]]
+          fi
+          git init -q candidate
+          git -C candidate remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git -C candidate fetch --no-tags --depth=1 origin "refs/heads/$BRANCH"
+          [[ "$(git -C candidate rev-parse FETCH_HEAD)" == "$HEAD_SHA" ]]
+          git -C candidate checkout -q --detach FETCH_HEAD
+          if [[ "$MODE" == gateway ]]; then
+            git -C candidate fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+            git -C candidate show "$GITHUB_SHA:.github/fork-proofs/$PR.mjs" > "$RUNNER_TEMP/probe.mjs"
+          fi
+          echo "Candidate $HEAD_SHA on $BRANCH, workflow $GITHUB_SHA"
+          printf 'Candidate `%s` · workflow `%s` · %s\n' "$HEAD_SHA" "$GITHUB_SHA" "$MODE" >> "$GITHUB_STEP_SUMMARY"
+      - name: Prepare pinned Node and pnpm
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          node_bin=$(find "$RUNNER_TOOL_CACHE/node" -path '*/24.*/x64/bin/node' -type f | sort -V | tail -1)
+          if [[ -z "$node_bin" ]]; then
+            npm install --prefix "$RUNNER_TEMP/js" --no-audit --no-fund node@24.24.0
+            node_bin="$RUNNER_TEMP/js/node_modules/.bin/node"
+          fi
+          export PATH="$(dirname "$node_bin"):$PATH"
+          spec=$(jq -r .packageManager package.json)
+          [[ "$spec" =~ ^pnpm@([0-9]+\.[0-9]+\.[0-9]+)(\+sha512\.([0-9a-f]{128}))?$ ]]
+          version=${BASH_REMATCH[1]}
+          hash=${BASH_REMATCH[3]}
+          mkdir -p "$RUNNER_TEMP/pnpm"
+          curl -fsS --retry 3 "https://registry.npmjs.org/pnpm/-/pnpm-$version.tgz" -o "$RUNNER_TEMP/pm.tgz"
+          if [[ -n "$hash" ]]; then
+            echo "$hash  $RUNNER_TEMP/pm.tgz" | sha512sum -c -
+          fi
+          cd "$RUNNER_TEMP"
+          npm install --prefix "$RUNNER_TEMP/pnpm" --no-fund --no-audit --no-save "$RUNNER_TEMP/pm.tgz"
+          echo "$(dirname "$node_bin")" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/pnpm/node_modules/.bin" >> "$GITHUB_PATH"
+          node -v
+      - name: Install frozen dependencies
+        working-directory: candidate
+        shell: bash
+        env:
+          PNPM_CONFIG_PACKAGE_IMPORT_METHOD: hardlink
+          PNPM_CONFIG_FROZEN_LOCKFILE: "true"
+          HUSKY: "0"
+        run: |
+          set -euo pipefail
+          pnpm --version
+          pnpm install --frozen-lockfile --config.engine-strict=false --reporter=append-only
+          git diff --exit-code -- pnpm-lock.yaml package.json
+      - name: Build candidate runtime
+        if: inputs.mode != 'tests'
+        working-directory: candidate
+        env:
+          NODE_OPTIONS: --max-old-space-size=8200
+          RAYON_NUM_THREADS: "3"
+        run: |
+          pnpm build:runtime
+          test -s dist/index.js
+          echo 'Runtime built' >> "$GITHUB_STEP_SUMMARY"
+      - name: Check selected test files
+        if: inputs.files != ''
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -ra paths <<< "$FILES"
+          (( ${#paths[@]} > 0 ))
+          for file in "${paths[@]}"; do
+            [[ "$file" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_./-]*\.test\.[cm]?[jt]sx?$ && "$file" != *..* ]]
+            git ls-files --error-unmatch -- "$file"
+          done
+          if [[ -n "$PROJECT" ]]; then
+            config="test/vitest/vitest.$PROJECT.config.ts"
+            test -f "$config"
+            node --no-maglev --no-concurrent-sparkplug --js-base-64 --expose-gc node_modules/vitest/vitest.mjs run --maxWorkers=1 --no-file-parallelism --testTimeout=60000 --hookTimeout=60000 --config "$config" --passWithNoTests=false "${paths[@]}" --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/report.json"
+            for file in "${paths[@]}"; do
+              jq -e --arg file "$PWD/$file" 'any(.testResults[]; .name==$file and any(.assertionResults[]; .status=="passed"))' "$RUNNER_TEMP/report.json"
+            done
+            jq -r '"Passed tests: " + (.numPassedTests|tostring)' "$RUNNER_TEMP/report.json" >> "$GITHUB_STEP_SUMMARY"
+          else
+            pnpm test "${paths[@]}" --maxWorkers=1
+          fi
+      - name: Isolated Gateway scenario
+        if: inputs.mode == 'gateway'
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/home"
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP/home" CI=true timeout -k 20 900 node "$RUNNER_TEMP/probe.mjs"
+          echo 'Gateway scenario passed' >> "$GITHUB_STEP_SUMMARY"
+      - name: Check revision at completion
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git -C candidate rev-parse HEAD)" == "$HEAD_SHA" ]]
+          [[ "$(git -C candidate ls-remote --exit-code origin "refs/heads/$BRANCH" | cut -f1)" == "$HEAD_SHA" ]]
+          if [[ "$PR" != 0 ]]; then
+            [[ "$(git ls-remote --exit-code https://github.com/openclaw/openclaw.git "refs/pull/$PR/head" | cut -f1)" == "$HEAD_SHA" ]]
+          fi
+          git -C candidate diff --exit-code --quiet HEAD
+      - name: Remove disposable files
+        if: always()
+        shell: bash
+        run: |
+          set -eu
+          test "$PWD" = "$GITHUB_WORKSPACE"
+          python3 - <<'PY'
+          import os, pathlib, shutil
+          for p in [pathlib.Path.cwd() / 'candidate', *[pathlib.Path(os.environ['RUNNER_TEMP']) / n for n in ('home','pnpm','js','pm.tgz','probe.mjs','report.json')]]:
+              if p.is_symlink() or p.is_file():
+                  p.unlink()
+              elif p.is_dir():
+                  shutil.rmtree(p)
+          PY
