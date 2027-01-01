@@ -28,6 +28,21 @@ if (process.argv[2] !== "--offline") {
     "hJzq7K+oWwLZAe6VlpCAvk2WE3ZQKybzSveBE3a+9VD5ICQHkoc+J5wu1aiabJuTafMImHES9i9CQYI6LfF1KA==",
   );
   execFileSync("tar", ["-xz", "-C", root], { input: bytes });
+  {
+    const cli = root + "/agy";
+    const archive = await fetch(
+      "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.7-6098544143237120/linux-x64/cli_linux_x64.tar.gz",
+    );
+    assert.equal(archive.status, 200);
+    const bytes = Buffer.from(await archive.arrayBuffer());
+    assert.equal(
+      createHash("sha512").update(bytes).digest("hex"),
+      "2de21550d8eebf98b21e7c5bbb430dadece3dc66a1ae021cab3feeab2fe42b76fc5729f446f4d7158f645225034b78465dcbdbcda4b7cab20500744de58fba6b",
+    );
+    execFileSync("tar", ["-xz", "-C", root, "antigravity"], { input: bytes });
+    fs.renameSync(root + "/antigravity", cli);
+    fs.chmodSync(cli, 0o700);
+  }
   execFileSync(
     "sudo",
     [
@@ -73,6 +88,12 @@ fs.chmodSync(real, 0o700);
 const claudeVersion = execFileSync(real, ["--version"], { encoding: "utf8" }).trim();
 assert.ok(claudeVersion.includes(version));
 console.log({ codexVersion, claudeVersion });
+const agyVersion = execFileSync(root + "/agy", ["--version"], {
+  encoding: "utf8",
+  timeout: 10000,
+}).trim();
+assert.ok(agyVersion.includes("1.6.7"));
+console.log({ agyVersion });
 const hits = (s) => s.split("in the inherited workspace. Omit cwd").length - 1;
 function eventStream(res, list) {
   res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -213,7 +234,9 @@ async function scenario(kind) {
     state = dir(home + "/state");
   const claude = kind.startsWith("claude"),
     drop = kind === "codex-excluded",
-    quiet = kind === "claude-hidden";
+    quiet = kind.endsWith("-hidden"),
+    acp = kind.startsWith("acpx-"),
+    viaDispatch = kind.startsWith("acpx-dispatch");
   const tag = "proof-" + kind,
     childTag = "child-" + randomUUID();
   const seen = [],
@@ -231,6 +254,76 @@ async function scenario(kind) {
       let body = [];
       for await (const part of q) body.push(part);
       const url = new URL(q.url, "http://localhost").pathname;
+      if (acp) {
+        const asJson = (x) =>
+          r.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(x));
+        if (q.method === "GET") {
+          const model = {
+            name: "models/gemini-3-flash-preview",
+            displayName: "Gemini 3 Flash",
+            supportedGenerationMethods: ["generateContent", "streamGenerateContent"],
+            inputTokenLimit: 1000000,
+            outputTokenLimit: 8192,
+          };
+          return asJson(url.endsWith("models") ? { models: [model] } : model);
+        }
+        if (url.endsWith("countTokens")) return asJson({ totalTokens: 16 });
+        if (!/generateContent$/i.test(url)) return r.writeHead(404).end();
+        const raw = Buffer.concat(body);
+        const req = JSON.parse(q.headers["content-encoding"] === "gzip" ? gunzipSync(raw) : raw);
+        const text = JSON.stringify(req.contents ?? []);
+        const tools = (req.tools ?? []).flatMap((group) =>
+          (group.functionDeclarations ?? group.function_declarations ?? []).map((t) => t.name),
+        );
+        const inventory = state + "/acpx/agy-contained/gemini/antigravity-cli/mcp/openclaw";
+        const lazy = fs.existsSync(inventory)
+          ? fs
+              .readdirSync(inventory)
+              .filter((n) => n.endsWith(".json"))
+              .map((n) => n.slice(0, -5))
+          : [];
+        const eager = tools
+          .filter((n) => /^(?:mcp_)?openclaw_/.test(n))
+          .map((n) => n.replace(/^(?:mcp_)?openclaw_/, ""));
+        const names = new Set([...lazy, ...eager]);
+        const helper = names.has("sessions_spawn");
+        const dispatch = names.has("dispatch_action");
+        const contained = text.includes("Antigravity built-in tools are disabled in this turn.");
+        const marker = url.includes("/gemini-4-neon:") && text.includes(tag);
+        const guided = hits(text);
+        console.log(
+          kind,
+          "provider",
+          JSON.stringify({
+            helper,
+            dispatch,
+            guided,
+            contained,
+            marker,
+            tools: tools.length,
+            lazy: lazy.length,
+            eager: eager.length,
+          }),
+        );
+        if (marker) seen.push({ helper, dispatch, guided, contained, catalog: names.size });
+        const message = {
+          candidates: [
+            {
+              content: { role: "model", parts: [{ text: "Done" }] },
+              index: 0,
+              finishReason: "STOP",
+            },
+          ],
+          usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 1, totalTokenCount: 11 },
+          modelVersion: url.split("/").pop().split(":")[0],
+        };
+        if (url.endsWith("streamGenerateContent"))
+          r.writeHead(200, { "content-type": "text/event-stream" }).end(
+            "data: " + JSON.stringify(message) + "\n\n",
+          );
+        else asJson(message);
+        return;
+      }
       if (q.method === "GET" && url === "/v1/responses") {
         r.writeHead(426).end();
         return;
@@ -433,6 +526,26 @@ async function scenario(kind) {
         }
       : {}),
   };
+  if (acp) {
+    fs.symlinkSync(root + "/agy", bin + "/agy");
+    const model = "acp-antigravity/gemini-4-neon-high";
+    delete config.agents.defaults.thinkingDefault;
+    config.agents.defaults.model = { primary: model };
+    config.agents.defaults.models = { [model]: { agentRuntime: { id: "acp-antigravity" } } };
+    config.tools.toolSearch = viaDispatch
+      ? { enabled: true, mode: "tools", include: [{ source: "openclaw" }] }
+      : false;
+    config.plugins.allow = ["proof-ingress", "acpx"];
+    config.plugins.entries = {
+      "proof-ingress": { enabled: true },
+      acpx: {
+        enabled: true,
+        config: { agentProcessEnvAllow: ["GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"] },
+      },
+    };
+    delete config.secrets;
+    delete config.models;
+  }
   write(state + "/openclaw.json", config);
   const env = {
     HOME: home,
@@ -454,12 +567,18 @@ async function scenario(kind) {
     OPENCLAW_DISABLE_GATEWAY_LOCAL_TERMINALS: "1",
     NO_COLOR: "1",
     CI: "1",
-    ...(claude
-      ? { ANTHROPIC_API_KEY: "fixture", CLAUDE_CONFIG_DIR: dir(home + "/claude") }
-      : {
-          OPENAI_API_KEY: "sk-test-fixture",
-          OPENCLAW_AGENT_RUNTIME: "codex",
-        }),
+    ...(acp
+      ? {
+          GEMINI_API_KEY: "test-fixture",
+          ACPX_AUTH_GEMINI_API_KEY: "test-fixture",
+          GOOGLE_GEMINI_BASE_URL: base,
+        }
+      : claude
+        ? { ANTHROPIC_API_KEY: "fixture", CLAUDE_CONFIG_DIR: dir(home + "/claude") }
+        : {
+            OPENAI_API_KEY: "sk-test-fixture",
+            OPENCLAW_AGENT_RUNTIME: "codex",
+          }),
   };
   const g = spawn(
     process.execPath,
@@ -504,7 +623,17 @@ async function scenario(kind) {
     );
     assert.ok(delivered && !failed);
     assert.equal(faults.length, 0);
-    if (claude) {
+    if (acp) {
+      assert.ok(fs.existsSync(state + "/acpx/agy-contained/gemini/config/hooks.json"));
+      assert.ok(seen.length > 0);
+      for (const x of seen) {
+        assert.ok(x.catalog > 0);
+        assert.equal(x.contained, true);
+        assert.equal(x.helper, !quiet && !viaDispatch);
+        assert.equal(x.dispatch, viaDispatch);
+        assert.equal(x.guided, Number(!quiet));
+      }
+    } else if (claude) {
       assert.deepEqual(seen, [{ helper: !quiet, guided: quiet ? 0 : 1 }]);
       if (!quiet) {
         console.log(kind, JSON.stringify({ refused, retried, accepted, child, childWorkspace }));
@@ -568,7 +697,7 @@ async function scenario(kind) {
     server.close();
   }
   assert.ok(g.exitCode !== null);
-  if (!claude) {
+  if (!claude && !acp) {
     const db = new DatabaseSync(state + "/agents/main/agent/openclaw-agent.sqlite", {
       readOnly: true,
     });
@@ -608,6 +737,10 @@ for (const scenarioName of [
   "claude-hidden",
   "codex-callable",
   "codex-excluded",
+  "acpx-direct",
+  "acpx-dispatch",
+  "acpx-dispatch-hidden",
+  "acpx-hidden",
 ]) {
   try {
     await scenario(scenarioName);
