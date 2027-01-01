@@ -1,0 +1,565 @@
+import assert from "node:assert/strict";
+import { spawn, execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
+import { zstdDecompressSync, gunzipSync } from "node:zlib";
+const root = process.env.HOME,
+  source = process.cwd();
+const write = (p, v) => fs.writeFileSync(p, typeof v === "string" ? v : JSON.stringify(v));
+const dir = (p) => (fs.mkdirSync(p, { recursive: true, mode: 0o700 }), p);
+const version = "2.1.358";
+const codexBin = path.resolve("extensions/codex/node_modules/.bin/codex");
+if (process.argv[2] !== "--offline") {
+  assert.equal(process.platform, "linux");
+  assert.ok(root.startsWith("/home/runner/") && root.endsWith("/home"));
+  const archive = await fetch(
+    "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-" +
+      version +
+      ".tgz",
+  );
+  assert.equal(archive.status, 200);
+  const bytes = Buffer.from(await archive.arrayBuffer());
+  assert.equal(
+    createHash("sha512").update(bytes).digest("base64"),
+    "hJzq7K+oWwLZAe6VlpCAvk2WE3ZQKybzSveBE3a+9VD5ICQHkoc+J5wu1aiabJuTafMImHES9i9CQYI6LfF1KA==",
+  );
+  execFileSync("tar", ["-xz", "-C", root], { input: bytes });
+  execFileSync(
+    "sudo",
+    [
+      "-n",
+      "unshare",
+      "--net",
+      "--",
+      "/bin/bash",
+      "-ceu",
+      'ip link set lo up; exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs /usr/bin/env -i HOME="$3" PATH="$4" CI=true "$5" "$6" --offline',
+      "loopback",
+      String(process.getuid()),
+      String(process.getgid()),
+      root,
+      process.env.PATH,
+      process.execPath,
+      process.argv[1],
+    ],
+    { stdio: "inherit" },
+  );
+  process.exit(0);
+}
+assert.notEqual(process.getuid(), 0);
+assert.deepEqual(
+  fs
+    .readdirSync("/sys/class/net")
+    .filter(
+      (n) =>
+        n !== "lo" &&
+        fs.existsSync("/proc/net/dev") &&
+        fs.readFileSync("/proc/net/dev", "utf8").includes(n + ":"),
+    ),
+  [],
+);
+const codexVersion = execFileSync(codexBin, ["--version"], { encoding: "utf8" }).trim();
+assert.match(codexVersion, /0\.180\.0/);
+const real = fs
+  .readdirSync(root + "/package", { recursive: true })
+  .map((p) => root + "/package/" + p)
+  .find((p) => fs.statSync(p).isFile() && fs.statSync(p).size > 50000000);
+assert.ok(real);
+fs.chmodSync(real, 0o700);
+const claudeVersion = execFileSync(real, ["--version"], { encoding: "utf8" }).trim();
+assert.ok(claudeVersion.includes(version));
+console.log({ codexVersion, claudeVersion });
+const hits = (s) => s.split("in the inherited workspace. Omit cwd").length - 1;
+function eventStream(res, list) {
+  res.writeHead(200, { "Content-Type": "text/event-stream" });
+  res.end(list.map((e) => "event: " + e.type + "\ndata: " + JSON.stringify(e) + "\n\n").join(""));
+}
+function claudeResponse(req, res, tool) {
+  const content = tool
+    ? {
+        type: "tool_use",
+        id: "toolu_" + randomUUID().replaceAll("-", ""),
+        name: "mcp__openclaw__sessions_spawn",
+        input: tool,
+      }
+    : { type: "text", text: "Done" };
+  const message = {
+    type: "message",
+    id: "msg_" + randomUUID(),
+    role: "assistant",
+    model: req.model,
+    content: [],
+    usage: { input_tokens: 5, output_tokens: 1 },
+    stop_reason: null,
+  };
+  const delta = { stop_reason: tool ? "tool_use" : "end_turn", stop_sequence: null };
+  if (!req.stream) {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ...message, ...delta, content: [content] }));
+    return;
+  }
+  eventStream(res, [
+    { type: "message_start", message },
+    {
+      type: "content_block_start",
+      index: 0,
+      content_block: tool ? { ...content, input: {} } : { type: "text", text: "" },
+    },
+    {
+      type: "content_block_delta",
+      index: 0,
+      delta: tool
+        ? { type: "input_json_delta", partial_json: JSON.stringify(content.input) }
+        : { type: "text_delta", text: "Done" },
+    },
+    { type: "content_block_stop", index: 0 },
+    { type: "message_delta", delta, usage: { output_tokens: 1 } },
+    { type: "message_stop" },
+  ]);
+}
+function codexResponse(req, res) {
+  const msg = {
+    type: "message",
+    id: "msg_" + randomUUID(),
+    role: "assistant",
+    status: "completed",
+    content: [{ type: "output_text", text: "Done", annotations: [] }],
+  };
+  const resp = {
+    id: "resp_" + randomUUID(),
+    object: "response",
+    model: req.model,
+    created_at: Math.floor(Date.now() / 1000),
+    status: "completed",
+    output: [msg],
+    usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11 },
+  };
+  eventStream(res, [
+    { type: "response.created", response: { ...resp, status: "in_progress", output: [] } },
+    { type: "response.output_item.done", output_index: 0, item: msg },
+    { type: "response.completed", response: resp },
+  ]);
+}
+function plugin(api) {
+  api.registerService({
+    id: "proof-ingress",
+    start({ config }) {
+      const root = process.env.PROOF_DIR;
+      const send = async () => {
+        const { sender, tag, drop } = JSON.parse(fs.readFileSync(root + "/request", "utf8"));
+        const cfg = { ...config };
+        const codex = config.plugins.entries.codex;
+        if (drop) {
+          const next = { ...codex.config };
+          Object.defineProperty(next, "codexDynamicToolsExclude", {
+            enumerable: true,
+            get() {
+              const exclude = fs.existsSync(root + "/failed");
+              if (exclude) fs.writeFileSync(root + "/excluded", "1");
+              return exclude ? ["sessions_spawn"] : [];
+            },
+          });
+          cfg.plugins = {
+            ...config.plugins,
+            entries: { ...config.plugins.entries, codex: { ...codex, config: next } },
+          };
+        }
+        const body = "Please check the workspace. " + tag;
+        const ctx = {
+          Body: body,
+          BodyForAgent: body,
+          RawBody: body,
+          CommandBody: body,
+          SenderId: sender,
+          SenderName: sender,
+          From: "telegram:group:-100001",
+          To: "telegram:-100001",
+          Provider: "telegram",
+          Surface: "telegram",
+          ChatType: "group",
+          GroupSubject: "Example",
+          SessionKey: "agent:main:telegram:group:-100001",
+          MessageSid: tag,
+          WasMentioned: true,
+          CommandAuthorized: true,
+          Timestamp: Date.now(),
+        };
+        const deliver = async (payload) => {
+          if (payload.isError)
+            fs.appendFileSync(root + "/error", String(payload.text).slice(0, 400));
+        };
+        await api.runtime.channel.reply.dispatchReplyWithBufferedBlockDispatcher({
+          ctx,
+          cfg,
+          dispatcherOptions: {
+            deliver,
+            onError: (e) => fs.appendFileSync(root + "/error", String(e).slice(0, 400)),
+          },
+        });
+      };
+      fs.writeFileSync(root + "/registered", "1");
+      const timer = setInterval(() => {
+        if (!fs.existsSync(root + "/request")) return;
+        clearInterval(timer);
+        send()
+          .catch((e) => fs.appendFileSync(root + "/error", String(e).slice(0, 400)))
+          .finally(() => fs.writeFileSync(root + "/finished", "1"));
+      }, 250);
+      timer.unref();
+    },
+  });
+}
+const safeText = (s) =>
+  s
+    .replace(/\u001b\[[0-9;]*m/g, "")
+    .replace(/(?:sk-|Bearer |token[=: ]+)[^\s,]+/gi, "[redacted]")
+    .replace(/[A-Za-z0-9_-]{32,}/g, "[id]")
+    .slice(0, 230);
+async function scenario(kind) {
+  const home = dir(root + "/" + kind),
+    bin = dir(home + "/bin"),
+    workspace = dir(home + "/workspace");
+  const pluginDir = dir(home + "/ingress"),
+    state = dir(home + "/state");
+  const claude = kind.startsWith("claude"),
+    drop = kind === "codex-excluded",
+    quiet = kind === "claude-hidden";
+  const tag = "proof-" + kind,
+    childTag = "child-" + randomUUID();
+  const seen = [],
+    faults = [];
+  let refused = false,
+    retried = false,
+    accepted = false,
+    child = false,
+    sent = false;
+  const server = http.createServer(async (q, r) => {
+    try {
+      let body = [];
+      for await (const part of q) body.push(part);
+      const url = new URL(q.url, "http://localhost").pathname;
+      if (!url.endsWith("/messages") && !url.endsWith("/responses")) {
+        r.writeHead(404);
+        r.end("{}");
+        return;
+      }
+      let data = Buffer.concat(body);
+      if (q.headers["content-encoding"] === "zstd") data = zstdDecompressSync(data);
+      if (q.headers["content-encoding"] === "gzip") data = gunzipSync(data);
+      const req = JSON.parse(data);
+      const text = JSON.stringify(req.messages ?? req.input ?? []);
+      const tools = (req.tools ?? []).flatMap((t) => [
+        t.name,
+        ...(t.tools ?? []).map((k) => k.name),
+      ]);
+      const helper = tools.includes(claude ? "mcp__openclaw__sessions_spawn" : "sessions_spawn");
+      const guided = hits(text),
+        marker = text.includes(tag),
+        isChild = text.includes(childTag) && !marker;
+      console.log(
+        kind,
+        "provider",
+        JSON.stringify({ helper, guided, marker, isChild, tools: tools.length }),
+      );
+      if (claude) {
+        let tool;
+        if (isChild) {
+          child = true;
+        } else if (marker) {
+          const responses = (req.messages ?? [])
+            .flatMap((m) => (Array.isArray(m.content) ? m.content : []))
+            .filter((x) => x.type === "tool_result");
+          const result = JSON.stringify(responses.at(-1) ?? {});
+          if (!seen.length) seen.push({ helper, guided });
+          if (!quiet && helper && !sent) {
+            sent = true;
+            tool = { task: childTag, cwd: home + "/elsewhere" };
+          } else if (sent && !retried && result.includes("inherit-only")) {
+            refused = true;
+            retried = true;
+            tool = { task: childTag };
+          } else if (retried && result.includes("accepted")) accepted = true;
+          if (responses.length)
+            console.log(
+              kind,
+              "MCP",
+              JSON.stringify({
+                results: responses.length,
+                refused,
+                retried,
+                accepted,
+                error: !!responses.at(-1)?.is_error,
+              }),
+            );
+        }
+        claudeResponse(req, r, tool);
+      } else {
+        const first = req.model === "gpt-5.4";
+        if (marker) seen.push({ helper, guided, first });
+        if (first && marker) {
+          write(home + "/failed", "1");
+          r.writeHead(404, { "Content-Type": "application/json" });
+          r.end(
+            JSON.stringify({
+              error: {
+                message: "Model not found",
+                type: "invalid_request_error",
+                code: "model_not_found",
+              },
+            }),
+          );
+        } else codexResponse(req, r);
+      }
+    } catch (e) {
+      faults.push(e.name);
+      r.writeHead(500);
+      r.end();
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = "http://127.0.0.1:" + server.address().port;
+  const port = server.address().port + 1;
+  const launcher = bin + "/claude";
+  write(
+    launcher,
+    [
+      "#!/bin/sh",
+      "pwd >> " + home + "/cwd",
+      "export ANTHROPIC_BASE_URL=" +
+        base +
+        " ANTHROPIC_API_KEY=fixture CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 ENABLE_TOOL_SEARCH=false",
+      "exec " + real + ' "$@"',
+    ].join("\n") + "\n",
+  );
+  fs.chmodSync(launcher, 0o700);
+  write(
+    pluginDir + "/index.mjs",
+    'import fs from "node:fs"; export default {id:"proof-ingress",name:"Proof ingress",description:"Synthetic group turn",register:' +
+      plugin.toString() +
+      "};",
+  );
+  write(pluginDir + "/openclaw.plugin.json", {
+    id: "proof-ingress",
+    name: "Proof ingress",
+    activation: { onStartup: true },
+    configSchema: { type: "object", properties: {}, additionalProperties: false },
+  });
+  write(pluginDir + "/package.json", {
+    name: "proof-ingress",
+    type: "module",
+    version: "1.0.0",
+    openclaw: { extensions: ["./index.mjs"] },
+  });
+  const key = "openai/gpt-5.4",
+    fallback = "openai/gpt-5.4-mini",
+    runtime = { agentRuntime: { id: "codex" } };
+  const config = {
+    gateway: {
+      mode: "local",
+      port,
+      bind: "loopback",
+      auth: { mode: "token", token: randomUUID() },
+      controlUi: { enabled: false },
+      tools: { allow: ["sessions_spawn"] },
+    },
+    agents: {
+      defaults: {
+        workspace,
+        skipBootstrap: true,
+        timeoutSeconds: 125,
+        thinkingDefault: "off",
+        model: claude
+          ? { primary: "claude-cli/claude-sonnet-4-6" }
+          : { primary: key, fallbacks: [fallback] },
+        ...(claude ? {} : { models: { [key]: runtime, [fallback]: runtime } }),
+        sandbox: { mode: "off" },
+        subagents: { maxSpawnDepth: 1 },
+      },
+      entries: { main: { workspace } },
+    },
+    tools: {
+      toolSearch: { enabled: false },
+      toolsBySender: {
+        "id:reader": { deny: ["web_fetch"] },
+        "id:quiet": { deny: ["web_fetch", "sessions_spawn"] },
+      },
+    },
+    plugins: {
+      allow: ["proof-ingress", "openai", "codex", "anthropic"],
+      slots: { memory: "none" },
+      load: { paths: [pluginDir] },
+      entries: {
+        "proof-ingress": { enabled: true },
+        anthropic: { enabled: claude },
+        openai: { enabled: !claude },
+        codex: {
+          enabled: !claude,
+          config: {
+            codexDynamicToolsLoading: "direct",
+            appServer: {
+              command: codexBin,
+              args: [
+                "app-server",
+                "--listen",
+                "stdio://",
+                "-c",
+                'openai_base_url="' + base + '/v1"',
+                "-c",
+                "analytics.enabled=false",
+              ],
+            },
+          },
+        },
+      },
+    },
+    ...(!claude
+      ? {
+          secrets: { providers: { default: { source: "env" } } },
+          models: {
+            mode: "merge",
+            providers: {
+              openai: {
+                api: "openai-responses",
+                apiKey: { source: "env", provider: "default", id: "OPENAI_API_KEY" },
+                baseUrl: base + "/v1",
+                models: [],
+              },
+            },
+          },
+        }
+      : {}),
+  };
+  write(state + "/openclaw.json", config);
+  const env = {
+    HOME: home,
+    PATH: bin + ":" + process.env.PATH,
+    PROOF_DIR: home,
+    OPENCLAW_HOME: home,
+    OPENCLAW_CONFIG_PATH: state + "/openclaw.json",
+    OPENCLAW_STATE_DIR: state,
+    OPENCLAW_GATEWAY_TOKEN: config.gateway.auth.token,
+    OPENCLAW_NO_RESPAWN: "1",
+    OPENCLAW_DISABLE_RESPAWN: "1",
+    OPENCLAW_DISABLE_BONJOUR: "1",
+    OPENCLAW_SKIP_CHANNELS: "1",
+    OPENCLAW_SKIP_CRON: "1",
+    OPENCLAW_SKIP_UPDATE_CHECK: "1",
+    OPENCLAW_SKIP_BROWSER_CONTROL_SERVER: "1",
+    OPENCLAW_SKIP_GMAIL_WATCHER: "1",
+    OPENCLAW_SKIP_STARTUP_MODEL_PREWARM: "1",
+    OPENCLAW_DISABLE_GATEWAY_LOCAL_TERMINALS: "1",
+    NO_COLOR: "1",
+    CI: "1",
+    ...(claude
+      ? { ANTHROPIC_API_KEY: "fixture", CLAUDE_CONFIG_DIR: dir(home + "/claude") }
+      : {
+          OPENAI_API_KEY: "sk-test-fixture",
+          OPENAI_BASE_URL: base + "/v1",
+          OPENCLAW_AGENT_RUNTIME: "codex",
+        }),
+  };
+  const g = spawn(
+    process.execPath,
+    ["dist/index.js", "gateway", "--port", String(port), "--bind", "loopback"],
+    { cwd: source, env, stdio: ["ignore", "pipe", "pipe"], detached: true },
+  );
+  const closed = new Promise((ok) => g.once("close", ok));
+  let log = "";
+  for (const stream of [g.stdout, g.stderr])
+    stream.on("data", (chunk) => (log = (log + chunk).slice(-45000)));
+  async function until(predicate, seconds) {
+    for (let i = 0; i < seconds * 4; i++) {
+      if (g.exitCode !== null || g.signalCode) throw Error("gateway exited");
+      if (await predicate()) return;
+      await wait(250);
+    }
+    throw Error("deadline");
+  }
+  try {
+    await until(
+      async () =>
+        fs.existsSync(home + "/registered") &&
+        (await fetch("http://127.0.0.1:" + port + "/health")
+          .then((r) => r.ok)
+          .catch(() => false)),
+      85,
+    );
+    console.log(kind, "gateway ready");
+    write(home + "/request", { sender: quiet ? "quiet" : "reader", tag, drop });
+    await until(() => fs.existsSync(home + "/finished"), 160);
+    if (accepted && !child) await until(() => child, 50);
+    assert.equal(faults.length, 0);
+    if (claude) {
+      assert.deepEqual(seen, [{ helper: !quiet, guided: quiet ? 0 : 1 }]);
+      if (!quiet) {
+        const starts = fs
+          .readFileSync(home + "/cwd", "utf8")
+          .trim()
+          .split("\n")
+          .filter((line) => line === workspace).length;
+        console.log(kind, JSON.stringify({ refused, retried, accepted, child, starts }));
+        assert.ok(refused && retried && accepted && child && starts >= 2);
+      }
+    } else {
+      console.log(kind, "dynamic exclusion read", fs.existsSync(home + "/excluded"));
+      assert.ok(seen.some((x) => x.first) && seen.some((x) => !x.first));
+      for (const x of seen) {
+        const active = x.first || !drop;
+        assert.ok(x.helper === active && x.guided === Number(active));
+      }
+    }
+    console.log(kind, "PASS");
+  } catch (e) {
+    console.log(
+      kind,
+      "FAIL",
+      e.name,
+      JSON.stringify({
+        registered: fs.existsSync(home + "/registered"),
+        inputs: seen.length,
+        faults,
+        launched: fs.existsSync(home + "/cwd"),
+      }),
+    );
+    if (fs.existsSync(home + "/error"))
+      console.log("Dispatch", safeText(fs.readFileSync(home + "/error", "utf8")));
+    for (const line of log
+      .split("\n")
+      .filter((v) =>
+        /fail|error|invalid|refus|unknown|denied|unsupported|missing|proof-ingress|timed out|schema|unavailable|warn|not found/i.test(
+          v,
+        ),
+      )
+      .slice(-12))
+      console.log("Diagnostic", safeText(line));
+    throw Error(kind);
+  } finally {
+    try {
+      process.kill(-g.pid, "SIGTERM");
+    } catch {}
+    await Promise.race([closed, wait(5000)]);
+    try {
+      process.kill(-g.pid, "SIGKILL");
+    } catch {}
+    server.closeAllConnections();
+    server.close();
+  }
+}
+let failed = 0;
+for (const scenarioName of [
+  "claude-callable",
+  "claude-hidden",
+  "codex-callable",
+  "codex-excluded",
+]) {
+  try {
+    await scenario(scenarioName);
+  } catch (e) {
+    failed++;
+    console.log("Failed scenario", scenarioName, e.name);
+  }
+}
+assert.equal(failed, 0);
