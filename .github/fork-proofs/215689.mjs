@@ -12,6 +12,9 @@ const root = process.env.HOME,
 const write = (p, v) => fs.writeFileSync(p, typeof v === "string" ? v : JSON.stringify(v));
 const dir = (p) => (fs.mkdirSync(p, { recursive: true, mode: 0o700 }), p);
 const version = "2.1.358";
+// ACPX uses ACP configOptions before legacy session.models. The pinned CLI
+// advertises "high" as thought_level, separate from the model selector.
+const agyModel = "gemini-4-neon";
 const codexBin = path.resolve("extensions/codex/node_modules/.bin/codex");
 if (process.argv[2] !== "--offline") {
   assert.equal(process.platform, "linux");
@@ -232,6 +235,8 @@ async function scenario(kind) {
     workspace = dir(home + "/workspace");
   const pluginDir = dir(home + "/ingress"),
     state = dir(home + "/state");
+  const agyHome = state + "/acpx/agy-contained/gemini";
+  const containmentPrepared = () => fs.existsSync(agyHome + "/config/hooks.json");
   const claude = kind.startsWith("claude"),
     drop = kind === "codex-excluded",
     quiet = kind.endsWith("-hidden"),
@@ -259,8 +264,8 @@ async function scenario(kind) {
           r.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(x));
         if (q.method === "GET") {
           const model = {
-            name: "models/gemini-3-flash-preview",
-            displayName: "Gemini 3 Flash",
+            name: "models/" + agyModel,
+            displayName: "Gemini 4 Neon",
             supportedGenerationMethods: ["generateContent", "streamGenerateContent"],
             inputTokenLimit: 1000000,
             outputTokenLimit: 8192,
@@ -275,7 +280,7 @@ async function scenario(kind) {
         const tools = (req.tools ?? []).flatMap((group) =>
           (group.functionDeclarations ?? group.function_declarations ?? []).map((t) => t.name),
         );
-        const inventory = state + "/acpx/agy-contained/gemini/antigravity-cli/mcp/openclaw";
+        const inventory = agyHome + "/antigravity-cli/mcp/openclaw";
         const lazy = fs.existsSync(inventory)
           ? fs
               .readdirSync(inventory)
@@ -289,7 +294,7 @@ async function scenario(kind) {
         const helper = names.has("sessions_spawn");
         const dispatch = names.has("dispatch_action");
         const contained = text.includes("Antigravity built-in tools are disabled in this turn.");
-        const marker = url.includes("/gemini-4-neon:") && text.includes(tag);
+        const marker = url.includes("/" + agyModel + ":") && text.includes(tag);
         const guided = hits(text);
         console.log(
           kind,
@@ -528,7 +533,7 @@ async function scenario(kind) {
   };
   if (acp) {
     fs.symlinkSync(root + "/agy", bin + "/agy");
-    const model = "acp-antigravity/gemini-4-neon-high";
+    const model = "acp-antigravity/" + agyModel;
     delete config.agents.defaults.thinkingDefault;
     config.agents.defaults.model = { primary: model };
     config.agents.defaults.models = { [model]: { agentRuntime: { id: "acp-antigravity" } } };
@@ -624,7 +629,7 @@ async function scenario(kind) {
     assert.ok(delivered && !failed);
     assert.equal(faults.length, 0);
     if (acp) {
-      assert.ok(fs.existsSync(state + "/acpx/agy-contained/gemini/config/hooks.json"));
+      assert.ok(containmentPrepared());
       assert.ok(seen.length > 0);
       for (const x of seen) {
         assert.ok(x.catalog > 0);
@@ -670,7 +675,9 @@ async function scenario(kind) {
         registered: fs.existsSync(home + "/registered"),
         inputs: seen.length,
         faults,
-        launched: fs.readdirSync(home).some((n) => n.startsWith("cwd-")),
+        ...(acp
+          ? { containmentPrepared: containmentPrepared() }
+          : { launched: fs.readdirSync(home).some((n) => n.startsWith("cwd-")) }),
       }),
     );
     if (fs.existsSync(home + "/error"))
