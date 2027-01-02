@@ -1076,7 +1076,17 @@ async function scenario(kind) {
   console.log(kind, "PASS");
 }
 let failed = 0;
-for (const scenarioName of ["codex-senders"]) {
+for (const scenarioName of [
+  "claude-callable",
+  "claude-hidden",
+  "codex-callable",
+  "codex-excluded",
+  "codex-senders",
+  "acpx-direct",
+  "acpx-dispatch",
+  "acpx-dispatch-hidden",
+  "acpx-hidden",
+]) {
   try {
     await scenario(scenarioName);
   } catch (e) {
