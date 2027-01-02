@@ -298,9 +298,33 @@ function verifyRequests(requests, sameThread) {
 
 function verifyNativeHistory(home, tags, starts) {
   const matching = [];
-  for (const file of fs.readdirSync(home, { recursive: true, withFileTypes: true })) {
-    if (!file.isFile() || !/^rollout-.*\.jsonl(?:\.zst)?$/.test(file.name)) continue;
-    const data = fs.readFileSync(path.join(file.parentPath, file.name));
+  const roots = new Set(starts.map((s) => s.sessionRoot));
+  function* rollouts(folder, depth) {
+    if (depth > 4 || !fs.existsSync(folder) || !fs.lstatSync(folder).isDirectory()) return;
+    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+      const name = path.join(folder, entry.name);
+      if (entry.isDirectory() && /^\d{2,4}$/.test(entry.name)) yield* rollouts(name, depth + 1);
+      if (
+        entry.isFile() &&
+        /^rollout-.*\.jsonl(?:\.zst)?$/.test(entry.name) &&
+        starts.some((s) => entry.name.includes(s.threadId))
+      )
+        yield entry;
+    }
+  }
+  const files = [];
+  for (const base of roots) {
+    assert.ok(path.resolve(base).startsWith(home + "/"));
+    for (const area of ["sessions", "archived_sessions"]) {
+      files.push(...rollouts(path.join(base, area), 0));
+    }
+  }
+  console.log("Scoped native history files", files.length);
+  assert.ok(files.length <= starts.length);
+  for (const file of files) {
+    const filePath = path.join(file.parentPath, file.name);
+    assert.ok(fs.statSync(filePath).size < 16777216);
+    const data = fs.readFileSync(filePath);
     const text = (file.name.endsWith(".zst") ? zstdDecompressSync(data) : data).toString();
     if (!tags.some((tag) => text.includes(tag))) continue;
     const rows = text
@@ -363,7 +387,7 @@ function captureCodexStarts(home) {
       "  const {threadId,input,additionalContext,dynamicTools} = params;",
       "  appendFileSync(" +
         JSON.stringify(home + "/captured") +
-        ', JSON.stringify({threadId,input,additionalContext,dynamicTools})+"\\n", {mode:0o600});',
+        ', JSON.stringify({threadId,input,additionalContext,dynamicTools,sessionRoot:process.env.CODEX_HOME || process.env.HOME+"/.codex"})+"\\n", {mode:0o600});',
       "});",
     ].join("\n"),
   );
@@ -395,6 +419,7 @@ async function replayCodex(home, args, starts, dynamicTools, tags) {
     }
   }
   async function call(method, params) {
+    console.log("Native check", method);
     send({ id: ++id, method, params });
     const reply = await receive((f) => f.id === id && !f.method);
     if (reply.error) {
