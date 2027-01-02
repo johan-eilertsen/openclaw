@@ -19,7 +19,10 @@ on:
         description: "Choose the smallest check that exercises the change"
         required: true
         type: choice
-        options: [tests, runtime, gateway]
+        options: [tests, runtime, gateway, ui-performance]
+      base:
+        description: "Full upstream base SHA for ui-performance"
+        type: string
       files:
         description: "Space-separated paths to test files (required in tests mode)"
         type: string
@@ -39,6 +42,7 @@ jobs:
       PR: ${{ inputs.pr }}
       HEAD_SHA: ${{ inputs.head }}
       BRANCH: ${{ inputs.branch }}
+      BASE_SHA: ${{ inputs.base }}
       MODE: ${{ inputs.mode }}
       FILES: ${{ inputs.files }}
       PROJECT: ${{ inputs.project }}
@@ -50,7 +54,7 @@ jobs:
           [[ "$HEAD_SHA" =~ ^[a-f0-9]{40}$ && "$PR" =~ ^(0|[1-9][0-9]{0,8})$ ]] || exit 1
           [[ "$BRANCH" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_./-]*$ ]] || exit 1
           git check-ref-format "refs/heads/$BRANCH"
-          [[ "$MODE" =~ ^(tests|runtime|gateway)$ ]] || exit 1
+          [[ "$MODE" =~ ^(tests|runtime|gateway|ui-performance)$ ]] || exit 1
           [[ "$MODE" != tests || -n "${FILES// /}" ]] || exit 1
           [[ -z "$FILES" || "$PROJECT" =~ ^[a-z0-9-]+$ ]] || exit 1
           [[ "$FILES" != *$'\n'* ]] || exit 1
@@ -63,6 +67,11 @@ jobs:
           git -C candidate fetch --no-tags --depth=1 origin "refs/heads/$BRANCH"
           [[ "$(git -C candidate rev-parse FETCH_HEAD)" == "$HEAD_SHA" ]] || exit 1
           git -C candidate checkout -q --detach FETCH_HEAD
+          if [[ "$MODE" == ui-performance ]]; then
+            [[ "$BASE_SHA" =~ ^[a-f0-9]{40}$ && "$BASE_SHA" != "$HEAD_SHA" ]] || exit 1
+            git -C candidate fetch --no-tags --depth=1 https://github.com/openclaw/openclaw.git "$BASE_SHA"
+            [[ "$(git -C candidate rev-parse FETCH_HEAD)" == "$BASE_SHA" ]] || exit 1
+          fi
           if [[ -n "$FILES" ]]; then
             test -f "candidate/test/vitest/vitest.$PROJECT.config.ts"
             read -ra paths <<< "$FILES"
@@ -90,7 +99,7 @@ jobs:
         run: |
           set -euo pipefail
           node_bin=$(find "$RUNNER_TOOL_CACHE/node" -path '*/24.*/x64/bin/node' -type f | sort -V | tail -1)
-          if [[ -z "$node_bin" ]]; then
+          if [[ -z "$node_bin" || ( "$MODE" == ui-performance && "$node_bin" != */24.24.0/* ) ]]; then
             npm install --prefix "$RUNNER_TEMP/js" --no-audit --no-fund node@24.24.0
             node_bin="$RUNNER_TEMP/js/node_modules/.bin/node"
           fi
@@ -122,7 +131,7 @@ jobs:
           pnpm install --frozen-lockfile --config.engine-strict=false --reporter=append-only
           git diff --exit-code -- pnpm-lock.yaml package.json
       - name: Build candidate runtime
-        if: inputs.mode != 'tests'
+        if: inputs.mode == 'runtime' || inputs.mode == 'gateway'
         working-directory: candidate
         env:
           NODE_OPTIONS: --max-old-space-size=8200
@@ -145,6 +154,14 @@ jobs:
             jq -e --arg file "$PWD/$file" 'any(.testResults[]; .name==$file and any(.assertionResults[]; .status=="passed"))' "$RUNNER_TEMP/report.json"
           done
           jq -r '"Passed tests: " + (.numPassedTests|tostring)' "$RUNNER_TEMP/report.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Compare Control UI with upstream base
+        if: inputs.mode == 'ui-performance'
+        working-directory: candidate
+        env:
+          OPENCLAW_BUILD_WORKER_DEPLOY_BUNDLE: "0"
+          PNPM_CONFIG_PACKAGE_IMPORT_METHOD: hardlink
+          NODE_OPTIONS: --max-old-space-size=8200
+        run: pnpm ui:check-performance:base "$BASE_SHA"
       - name: Isolated Gateway scenario
         if: inputs.mode == 'gateway'
         working-directory: candidate
